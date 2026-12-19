@@ -1,0 +1,256 @@
+import { MediaFile } from './media-file';
+
+/**
+ * Turns what the content script found into the popup's list: every distinct
+ * URL is its own entry (only identical URLs are merged), sizes come from real
+ * measurement, and guessed full-size "original" URLs are added when they load.
+ */
+
+export interface ImageSize {
+  width: number;
+  height: number;
+}
+
+/** A measured size, or null when the URL failed to load as an image. */
+export type MeasuredSizes = Record<string, ImageSize | null>;
+
+export interface MediaCandidate {
+  type: MediaFile['type'];
+  src: string;
+  width?: number | undefined;
+  height?: number | undefined;
+  /** Not on the page: guessed by removing a size suffix or query string. */
+  generated: boolean;
+  /** For guesses: the page URLs this one was derived from. */
+  parents: string[];
+}
+
+export interface DetectedFile extends MediaFile {
+  /** Unique id for the entry (its URL). */
+  key: string;
+  generated: boolean;
+}
+
+/** Query params that only pick a size, quality or format. */
+const SIZE_PARAMS = new Set([
+  'w',
+  'width',
+  'h',
+  'height',
+  'size',
+  'resize',
+  'fit',
+  'crop',
+  'quality',
+  'q',
+  'dpr',
+  'scale',
+  'format',
+  'fm',
+  'auto',
+  'imwidth',
+  'maxwidth',
+  'maxheight',
+]);
+
+/** Shopify size suffix: "name_480x.jpg", "name_grande.jpg", "name_100x100@2x.jpg". */
+const SHOPIFY_SIZE_SUFFIX =
+  /_(?:\d+x\d*|\d*x\d+|pico|icon|thumb|small|compact|medium|large|grande|original|master)(?:_crop_(?:top|center|bottom|left|right))?(?:@\dx)?(?=\.[a-z0-9]+$)/i;
+
+/** WordPress generated size: "name-300x200.jpg". */
+const WORDPRESS_SIZE_SUFFIX = /-\d+x\d+(?=\.[a-z0-9]+$)/i;
+
+const isShopifyUrl = (url: URL) =>
+  url.hostname.endsWith('cdn.shopify.com') ||
+  url.pathname.includes('/cdn/shop/');
+
+const parseHttpUrl = (src: string): URL | null => {
+  try {
+    const url = new URL(src);
+
+    return /^https?:$/.test(url.protocol) ? url : null;
+  } catch {
+    return null;
+  }
+};
+
+/** The path with any known size suffix removed from the file name. */
+const stripSizeFromPath = (url: URL): string => {
+  let path = url.pathname;
+
+  if (isShopifyUrl(url)) {
+    path = path.replace(SHOPIFY_SIZE_SUFFIX, '');
+  }
+
+  return path.replace(WORDPRESS_SIZE_SUFFIX, '');
+};
+
+/**
+ * Guesses for the full-size version of an image URL: the size suffix removed,
+ * size query params removed, and the query removed entirely. Many of these
+ * 404; the popup only shows the ones that load.
+ */
+export const getOriginalCandidates = (src: string): string[] => {
+  const url = parseHttpUrl(src);
+
+  if (!url) {
+    return [];
+  }
+
+  const results = new Set<string>();
+  const strippedPath = stripSizeFromPath(url);
+
+  const withoutSizeParams = new URLSearchParams(
+    Array.from(url.searchParams.entries()).filter(
+      ([name]) => !SIZE_PARAMS.has(name.toLowerCase())
+    )
+  ).toString();
+
+  for (const path of new Set([url.pathname, strippedPath])) {
+    for (const search of new Set([url.search, withoutSizeParams, ''])) {
+      const candidate = new URL(url.href);
+      candidate.pathname = path;
+      candidate.search = search;
+      results.add(candidate.href);
+    }
+  }
+
+  results.delete(url.href);
+
+  return Array.from(results);
+};
+
+/**
+ * Every distinct URL in page order, each followed by its guessed originals.
+ * Identical URLs are merged, keeping the page's size if one was reported.
+ */
+export const buildCandidates = (files: MediaFile[]): MediaCandidate[] => {
+  const bySrc = new Map<string, MediaCandidate>();
+
+  const add = (candidate: MediaCandidate) => {
+    const existing = bySrc.get(candidate.src);
+
+    if (!existing) {
+      bySrc.set(candidate.src, candidate);
+      return;
+    }
+
+    // Seen on the page beats guessed; a known size beats an unknown one.
+    existing.generated = existing.generated && candidate.generated;
+    existing.parents = existing.generated
+      ? Array.from(new Set([...existing.parents, ...candidate.parents]))
+      : [];
+
+    if (!existing.width && candidate.width && candidate.height) {
+      existing.width = candidate.width;
+      existing.height = candidate.height;
+    }
+  };
+
+  for (const file of files) {
+    if (!file.src) {
+      continue;
+    }
+
+    add({
+      type: file.type,
+      src: file.src,
+      width: file.width || undefined,
+      height: file.height || undefined,
+      generated: false,
+      parents: [],
+    });
+
+    if (file.type === 'image') {
+      for (const src of getOriginalCandidates(file.src)) {
+        add({ type: 'image', src, generated: true, parents: [file.src] });
+      }
+    }
+  }
+
+  return Array.from(bySrc.values());
+};
+
+/** Image URLs whose real size isn't known yet. */
+export const getUrlsToMeasure = (
+  candidates: MediaCandidate[],
+  measured: MeasuredSizes
+): string[] =>
+  candidates
+    .filter(
+      (c) =>
+        c.type === 'image' && !(c.width && c.height) && !(c.src in measured)
+    )
+    .map((c) => c.src);
+
+const sizeOf = (
+  candidate: MediaCandidate,
+  measured: MeasuredSizes
+): ImageSize | null | undefined =>
+  candidate.width && candidate.height
+    ? { width: candidate.width, height: candidate.height }
+    : measured[candidate.src];
+
+const area = (size: ImageSize) => size.width * size.height;
+
+/**
+ * The list to show. Every page URL appears (with a size once measured; one
+ * that fails to load shows a placeholder). A guessed URL appears only when it
+ * loads at a larger size than every page URL it came from, since otherwise
+ * it's the same file again (e.g. only a cache-busting "?v=" was dropped); and
+ * among guesses for the same file at the same size, only the first.
+ */
+export const resolveFiles = (
+  candidates: MediaCandidate[],
+  measured: MeasuredSizes
+): DetectedFile[] => {
+  const bySrc = new Map(candidates.map((c) => [c.src, c]));
+  const shownGuesses = new Set<string>();
+
+  return candidates.flatMap((c) => {
+    const size = sizeOf(c, measured);
+
+    if (c.generated) {
+      if (!size) {
+        return [];
+      }
+
+      const parentSizes = c.parents.map((src) => {
+        const parent = bySrc.get(src);
+
+        return parent ? sizeOf(parent, measured) : null;
+      });
+
+      // Wait until the parents are measured, then require a real upgrade.
+      if (
+        parentSizes.some((s) => s === undefined) ||
+        parentSizes.some((s) => s && area(s) >= area(size))
+      ) {
+        return [];
+      }
+
+      const url = new URL(c.src);
+      const sameFile = `${url.host}${url.pathname}@${size.width}x${size.height}`;
+
+      if (shownGuesses.has(sameFile)) {
+        return [];
+      }
+
+      shownGuesses.add(sameFile);
+    }
+
+    const file: DetectedFile = {
+      type: c.type,
+      src: c.src,
+      key: c.src,
+      generated: c.generated,
+    };
+
+    if (size) {
+      file.width = size.width;
+      file.height = size.height;
+    }
+
+    return [file];
+  });
+};

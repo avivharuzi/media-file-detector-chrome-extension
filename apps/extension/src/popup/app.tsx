@@ -1,6 +1,7 @@
-import { ReactNode, useEffect, useMemo, useState } from 'react';
+import { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
   Download,
   ExternalLink,
   FileArchive,
@@ -10,11 +11,20 @@ import {
   ImageOff,
   Loader2,
   Play,
+  RefreshCw,
   Settings as SettingsIcon,
   SearchX,
 } from 'lucide-react';
 
 import { MediaFile } from '../shared/media-file';
+import {
+  DetectedFile,
+  MeasuredSizes,
+  buildCandidates,
+  getUrlsToMeasure,
+  resolveFiles,
+} from '../shared/media-variants';
+import { measureImages } from '../shared/measure-images';
 import { downloadFilesAsZip } from '../shared/download-files-as-zip';
 import { DEFAULT_SETTINGS, loadSettings } from '../shared/settings';
 import { Switch } from '../shared/ui/switch';
@@ -25,6 +35,11 @@ enum TabValue {
 }
 
 type Status = 'loading' | 'ready' | 'unavailable';
+
+type ZipKind = 'tab' | 'everything' | 'selected';
+
+const plural = (count: number, noun: string) =>
+  `${count} ${noun}${count === 1 ? '' : 's'}`;
 
 export const App = () => {
   const [tabValue, setTabValue] = useState(TabValue.Images);
@@ -45,7 +60,9 @@ export const App = () => {
   const [title, setTitle] = useState<string>('');
   const [host, setHost] = useState<string>('');
   const [selectedMediaFiles, setSelectedMediaFiles] = useState<string[]>([]);
-  const [zipping, setZipping] = useState<'all' | 'selected' | null>(null);
+  const [measured, setMeasured] = useState<MeasuredSizes>({});
+  const [zipping, setZipping] = useState<ZipKind | null>(null);
+  const [rescanning, setRescanning] = useState(false);
 
   const isMediaFileValid = (mediaFile: MediaFile) => {
     if (mediaFile.type === 'image') {
@@ -69,10 +86,39 @@ export const App = () => {
     return true;
   };
 
-  const validMediaFiles = useMemo(
-    () => mediaFiles.filter(isMediaFileValid),
+  // Every distinct URL, plus guessed full-size URLs (shown once they load).
+  const candidates = useMemo(() => buildCandidates(mediaFiles), [mediaFiles]);
+
+  const detectedFiles = useMemo(
+    () => resolveFiles(candidates, measured),
+    [candidates, measured]
+  );
+
+  const urlsToMeasure = useMemo(
+    () => getUrlsToMeasure(candidates, measured),
+    [candidates, measured]
+  );
+
+  // Measure the real size of every candidate URL; the page's own numbers are
+  // missing or unreliable for srcset images and URLs found in the source.
+  useEffect(() => {
+    if (!urlsToMeasure.length) {
+      return;
+    }
+
+    return measureImages(urlsToMeasure, (results) =>
+      setMeasured((prev) => ({ ...prev, ...results }))
+    );
+    // Only restart when the set of files changes, not on every batch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [mediaFiles, minWidthAndHeight, requireResolution]
+  }, [candidates]);
+
+  const measuring = urlsToMeasure.length > 0;
+
+  const validMediaFiles = useMemo(
+    () => detectedFiles.filter(isMediaFileValid),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [detectedFiles, minWidthAndHeight, requireResolution]
   );
 
   const counts = useMemo(
@@ -98,14 +144,34 @@ export const App = () => {
   const selectedValidUrls = useMemo(
     () =>
       validMediaFiles
-        .map((file) => file.src)
-        .filter((src) => selectedMediaFiles.includes(src)),
+        .filter((file) => selectedMediaFiles.includes(file.key))
+        .map((file) => file.src),
     [validMediaFiles, selectedMediaFiles]
   );
 
+  const selectedCounts = useMemo(() => {
+    const selected = validMediaFiles.filter((file) =>
+      selectedMediaFiles.includes(file.key)
+    );
+
+    return {
+      images: selected.filter((file) => file.type === 'image').length,
+      videos: selected.filter((file) => file.type === 'video').length,
+    };
+  }, [validMediaFiles, selectedMediaFiles]);
+
+  const selectedSummary = [
+    selectedCounts.images > 0 && plural(selectedCounts.images, 'image'),
+    selectedCounts.videos > 0 && plural(selectedCounts.videos, 'video'),
+  ]
+    .filter(Boolean)
+    .join(', ');
+
+  const tabNoun = tabValue === TabValue.Images ? 'image' : 'video';
+
   const allVisibleSelected =
     filteredMediaFiles.length > 0 &&
-    filteredMediaFiles.every((file) => selectedMediaFiles.includes(file.src));
+    filteredMediaFiles.every((file) => selectedMediaFiles.includes(file.key));
 
   useEffect(() => {
     (async () => {
@@ -121,45 +187,68 @@ export const App = () => {
       }
     })();
 
-    (async () => {
-      try {
-        const [tab] = await chrome.tabs.query({
-          active: true,
-          lastFocusedWindow: true,
-        });
-
-        setTitle(tab?.title ?? '');
-
-        try {
-          setHost(tab?.url ? new URL(tab.url).hostname : '');
-        } catch {
-          setHost('');
-        }
-
-        if (tab?.id) {
-          const response = await chrome.tabs.sendMessage(tab.id, {
-            action: 'getMediaFiles',
-          });
-
-          setMediaFiles(response || []);
-          setSelectedMediaFiles([]);
-          setStatus('ready');
-        } else {
-          setStatus('unavailable');
-        }
-      } catch (error) {
-        console.error(error);
-        setStatus('unavailable');
-      }
-    })();
+    scanPage();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /** Asks the content script for the page's media. Safe to call again to rescan. */
+  async function scanPage() {
+    try {
+      const [tab] = await chrome.tabs.query({
+        active: true,
+        lastFocusedWindow: true,
+      });
+
+      setTitle((prev) => prev || tab?.title || '');
+
+      try {
+        setHost(tab?.url ? new URL(tab.url).hostname : '');
+      } catch {
+        setHost('');
+      }
+
+      if (!tab?.id) {
+        setStatus('unavailable');
+        return;
+      }
+
+      const response: MediaFile[] =
+        (await chrome.tabs.sendMessage(tab.id, { action: 'getMediaFiles' })) ||
+        [];
+      const found = new Set(buildCandidates(response).map((c) => c.src));
+
+      setMediaFiles(response);
+      // Keep selections that are still on the page.
+      setSelectedMediaFiles((prev) => prev.filter((key) => found.has(key)));
+      setStatus('ready');
+    } catch (error) {
+      console.error(error);
+      setStatus('unavailable');
+    }
+  }
+
+  const handleRescan = async () => {
+    if (rescanning) {
+      return;
+    }
+
+    setRescanning(true);
+
+    // Keep the spinner visible briefly so a fast rescan still reads as one.
+    await Promise.all([
+      scanPage(),
+      new Promise((resolve) => setTimeout(resolve, 400)),
+    ]);
+
+    setRescanning(false);
+  };
 
   const downloadOptions = () => ({
     title: useTitleNaming ? title : undefined,
     inFolder: zipInFolder,
   });
 
-  const zipDownload = async (urls: string[], kind: 'all' | 'selected') => {
+  const zipDownload = async (urls: string[], kind: ZipKind) => {
     if (!urls.length || zipping) {
       return;
     }
@@ -175,10 +264,16 @@ export const App = () => {
     }
   };
 
-  const handleDownloadAll = () =>
+  const handleDownloadTab = () =>
+    zipDownload(
+      filteredMediaFiles.map((file) => file.src),
+      'tab'
+    );
+
+  const handleDownloadEverything = () =>
     zipDownload(
       validMediaFiles.map((file) => file.src),
-      'all'
+      'everything'
     );
 
   const handleDownloadSelected = () =>
@@ -195,20 +290,20 @@ export const App = () => {
     window.open(url, '_blank');
   };
 
-  const handleSelectFile = (file: MediaFile) => {
+  const handleSelectFile = (file: DetectedFile) => {
     setSelectedMediaFiles((prev) =>
-      prev.includes(file.src)
-        ? prev.filter((src) => src !== file.src)
-        : [...prev, file.src]
+      prev.includes(file.key)
+        ? prev.filter((key) => key !== file.key)
+        : [...prev, file.key]
     );
   };
 
   const toggleSelectAllVisible = () => {
-    const visible = filteredMediaFiles.map((file) => file.src);
+    const visible = filteredMediaFiles.map((file) => file.key);
 
     setSelectedMediaFiles((prev) =>
       allVisibleSelected
-        ? prev.filter((src) => !visible.includes(src))
+        ? prev.filter((key) => !visible.includes(key))
         : Array.from(new Set([...prev, ...visible]))
     );
   };
@@ -254,6 +349,19 @@ export const App = () => {
             count={counts[TabValue.Videos]}
           />
         </div>
+
+        <button
+          type="button"
+          aria-label="Rescan page"
+          title="Rescan page"
+          onClick={handleRescan}
+          disabled={rescanning || status === 'loading'}
+          className="-mr-2 flex size-9 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:outline-none disabled:cursor-default disabled:hover:bg-transparent dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+        >
+          <RefreshCw
+            className={`size-[18px] ${rescanning ? 'animate-spin' : ''}`}
+          />
+        </button>
 
         <button
           type="button"
@@ -374,9 +482,9 @@ export const App = () => {
           <div className="grid grid-cols-3 gap-3">
             {filteredMediaFiles.map((file) => (
               <MediaCard
-                key={file.src}
+                key={file.key}
                 file={file}
-                selected={selectedMediaFiles.includes(file.src)}
+                selected={selectedMediaFiles.includes(file.key)}
                 onToggle={() => handleSelectFile(file)}
                 onOpen={() => openInNewTab(file.src)}
                 onDownload={() => handleDownload(file.src)}
@@ -399,9 +507,18 @@ export const App = () => {
           </button>
           <span className="text-sm text-zinc-500 tabular-nums dark:text-zinc-400">
             {selectedValidUrls.length > 0
-              ? `${selectedValidUrls.length} selected`
-              : `${validMediaFiles.length} files`}
+              ? `${selectedSummary} selected`
+              : plural(filteredMediaFiles.length, tabNoun)}
           </span>
+          {measuring && (
+            <span
+              className="inline-flex items-center gap-1.5 text-xs text-zinc-400"
+              title="Loading each image variant to find its real size"
+            >
+              <Loader2 className="size-3.5 animate-spin" />
+              Checking sizes…
+            </span>
+          )}
 
           <div className="ml-auto flex items-center gap-2">
             {selectedValidUrls.length > 0 && (
@@ -416,24 +533,143 @@ export const App = () => {
                 ) : (
                   <FileArchive className="size-4" />
                 )}
-                Download Selected ({selectedValidUrls.length})
+                Download selected ({selectedValidUrls.length})
               </button>
             )}
-            <button
-              type="button"
-              onClick={handleDownloadAll}
-              disabled={validMediaFiles.length === 0 || !!zipping}
-              className="inline-flex h-9 items-center gap-2 rounded-lg bg-indigo-600 px-4 text-sm font-semibold text-white shadow-sm shadow-indigo-600/30 transition hover:bg-indigo-500 focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:focus-visible:ring-offset-zinc-900"
-            >
-              {zipping === 'all' ? (
-                <Loader2 className="size-4 animate-spin" />
-              ) : (
-                <FolderArchive className="size-4" />
-              )}
-              Download All ({validMediaFiles.length})
-            </button>
+            <DownloadAllButton
+              label={`Download ${plural(filteredMediaFiles.length, tabNoun)}`}
+              everythingCount={validMediaFiles.length}
+              showEverything={
+                validMediaFiles.length > filteredMediaFiles.length
+              }
+              disabled={!!zipping}
+              tabDisabled={filteredMediaFiles.length === 0}
+              busy={zipping === 'tab' || zipping === 'everything'}
+              onDownloadTab={handleDownloadTab}
+              onDownloadEverything={handleDownloadEverything}
+            />
           </div>
         </footer>
+      )}
+    </div>
+  );
+};
+
+interface DownloadAllButtonProps {
+  label: string;
+  everythingCount: number;
+  showEverything: boolean;
+  disabled: boolean;
+  tabDisabled: boolean;
+  busy: boolean;
+  onDownloadTab: () => void;
+  onDownloadEverything: () => void;
+}
+
+/** Primary button for the current tab, with a menu to download every tab. */
+const DownloadAllButton = ({
+  label,
+  everythingCount,
+  showEverything,
+  disabled,
+  tabDisabled,
+  busy,
+  onDownloadTab,
+  onDownloadEverything,
+}: DownloadAllButtonProps) => {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (!ref.current?.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+      }
+    };
+
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const base =
+    'inline-flex h-9 items-center bg-indigo-600 text-sm font-semibold text-white transition hover:bg-indigo-500 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:focus-visible:ring-offset-zinc-900';
+
+  return (
+    <div
+      ref={ref}
+      className="relative flex rounded-lg shadow-sm shadow-indigo-600/30"
+    >
+      <button
+        type="button"
+        onClick={onDownloadTab}
+        disabled={disabled || tabDisabled}
+        className={`${base} gap-2 px-4 ${
+          showEverything ? 'rounded-l-lg' : 'rounded-lg'
+        }`}
+      >
+        {busy ? (
+          <Loader2 className="size-4 animate-spin" />
+        ) : (
+          <FolderArchive className="size-4" />
+        )}
+        {label}
+      </button>
+
+      {showEverything && (
+        <>
+          <button
+            type="button"
+            aria-label="More download options"
+            aria-haspopup="menu"
+            aria-expanded={open}
+            onClick={() => setOpen((prev) => !prev)}
+            disabled={disabled}
+            className={`${base} rounded-r-lg border-l border-indigo-500/60 px-2`}
+          >
+            <ChevronDown
+              className={`size-4 transition-transform ${
+                open ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
+          {open && (
+            <div
+              role="menu"
+              className="absolute right-0 bottom-full mb-2 w-60 overflow-hidden rounded-lg border border-zinc-200 bg-white p-1 shadow-lg dark:border-zinc-700 dark:bg-zinc-800"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onDownloadEverything();
+                }}
+                className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm text-zinc-700 transition hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-700"
+              >
+                <FolderArchive className="size-4 text-zinc-400" />
+                <span className="flex-1">Download everything</span>
+                <span className="text-xs text-zinc-400 tabular-nums">
+                  {everythingCount}
+                </span>
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -474,7 +710,7 @@ const TabButton = ({ active, onClick, icon, label, count }: TabButtonProps) => (
 );
 
 interface MediaCardProps {
-  file: MediaFile;
+  file: DetectedFile;
   selected: boolean;
   onToggle: () => void;
   onOpen: () => void;
@@ -545,6 +781,15 @@ const MediaCard = ({
         >
           <Check className="size-3.5" strokeWidth={3} />
         </span>
+
+        {file.generated && (
+          <span
+            className="absolute bottom-2 left-2 rounded-md bg-indigo-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm"
+            title="Not linked on the page: found by removing the size from the URL"
+          >
+            Original
+          </span>
+        )}
 
         {file.width && file.height ? (
           <span className="absolute right-2 bottom-2 rounded-md bg-black/60 px-1.5 py-0.5 text-[11px] font-medium text-white tabular-nums backdrop-blur-sm">

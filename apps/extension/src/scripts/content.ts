@@ -169,17 +169,96 @@ const findMediaFilesInSource = async (): Promise<MediaFile[]> => {
     .filter((file): file is MediaFile => file !== null);
 };
 
+const toAbsoluteUrl = (url: string): string | null => {
+  try {
+    return new URL(url, document.baseURI).href;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * URLs from a srcset ("a.jpg 480w, b.jpg 2x"). Splits on whitespace rather
+ * than commas because CDN URLs can contain commas (e.g. "w_100,h_100").
+ */
+const parseSrcset = (srcset: string): string[] => {
+  const urls: string[] = [];
+  const tokens = srcset.trim().split(/\s+/).filter(Boolean);
+
+  for (let i = 0; i < tokens.length; i++) {
+    let token = tokens[i] as string;
+
+    // "a.jpg," has no descriptor; strip the separator.
+    const endsCandidate = token.endsWith(',');
+    token = token.replace(/,+$/, '');
+
+    if (token && !/^\d+(\.\d+)?[wxh]$/.test(token)) {
+      const url = toAbsoluteUrl(token);
+
+      if (url) {
+        urls.push(url);
+      }
+    }
+
+    // Skip the descriptor that follows a URL, e.g. "480w,".
+    if (!endsCandidate && /^\d+(\.\d+)?[wxh],?$/.test(tokens[i + 1] ?? '')) {
+      i++;
+    }
+  }
+
+  return urls;
+};
+
+/**
+ * Every URL an <img> can show: the file currently displayed, its src
+ * attribute, and each srcset candidate.
+ *
+ * Width/height are attached only when they're the real pixel size of that
+ * exact URL. With srcset or <picture>, naturalWidth is "density-corrected"
+ * and belongs to currentSrc, not to src, so it can't be trusted; the popup
+ * measures those files itself.
+ */
+const collectImageCandidates = (img: HTMLImageElement): MediaFile[] => {
+  const responsive =
+    !!img.getAttribute('srcset') || img.parentElement?.tagName === 'PICTURE';
+  const current = img.currentSrc || img.src;
+  const hasSize = img.complete && img.naturalWidth > 0 && !responsive;
+
+  const files: MediaFile[] = [];
+
+  if (current) {
+    files.push(
+      hasSize
+        ? {
+            type: 'image',
+            src: current,
+            width: img.naturalWidth,
+            height: img.naturalHeight,
+          }
+        : { type: 'image', src: current }
+    );
+  }
+
+  if (img.src && img.src !== current) {
+    files.push({ type: 'image', src: img.src });
+  }
+
+  for (const src of parseSrcset(img.getAttribute('srcset') || '')) {
+    files.push({ type: 'image', src });
+  }
+
+  return files;
+};
+
 const findMediaFiles = async (): Promise<MediaFile[]> => {
   const images = Array.from(
     document.querySelectorAll<HTMLImageElement>('img')
-  ).map(
-    (img) =>
-      ({
-        type: 'image',
-        src: img.src,
-        width: img.naturalWidth,
-        height: img.naturalHeight,
-      } as MediaFile)
+  ).flatMap(collectImageCandidates);
+
+  const pictureSources = Array.from(
+    document.querySelectorAll<HTMLSourceElement>('picture source[srcset]')
+  ).flatMap((source) =>
+    parseSrcset(source.srcset).map((src): MediaFile => ({ type: 'image', src }))
   );
 
   const videos = [
@@ -208,6 +287,7 @@ const findMediaFiles = async (): Promise<MediaFile[]> => {
   // DOM results go first so their width/height win when deduplicating.
   const mediaFiles = [
     ...images,
+    ...pictureSources,
     ...videos,
     ...mediaFilesFromUrls,
     ...(await findMediaFilesInSource()),

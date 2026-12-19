@@ -44,14 +44,17 @@ export const downloadFilesAsZip = async (
 ): Promise<void> => {
   const zip = new JSZip();
   const id = nanoid();
-  const safeTitle = title !== undefined ? sanitizeFileName(title) || 'files' : undefined;
+  const safeTitle =
+    title !== undefined ? sanitizeFileName(title) || 'files' : undefined;
 
   const baseName = safeTitle ?? `files_${id}`;
   const target = inFolder ? zip.folder(baseName) ?? zip : zip;
 
   const baseNames = safeTitle
     ? buildTitleBaseNames(safeTitle, urls.length)
-    : urls.map((_, index) => `${id}_${(index + 1).toString().padStart(4, '0')}`);
+    : urls.map(
+        (_, index) => `${id}_${(index + 1).toString().padStart(4, '0')}`
+      );
 
   // Fetch all files and add them to the zip
   await Promise.all(
