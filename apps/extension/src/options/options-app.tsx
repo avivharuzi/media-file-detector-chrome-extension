@@ -1,19 +1,5 @@
-import { useEffect, useState } from 'react';
-
-import {
-  Alert,
-  Box,
-  Button,
-  Checkbox,
-  Container,
-  CssBaseline,
-  FormControlLabel,
-  FormGroup,
-  Paper,
-  Stack,
-  TextField,
-  Typography,
-} from '@mui/material';
+import { ReactNode, useEffect, useState } from 'react';
+import { CheckCircle2, Image as ImageIcon } from 'lucide-react';
 
 import {
   DEFAULT_SETTINGS,
@@ -21,6 +7,7 @@ import {
   loadSettings,
   saveSettings,
 } from '../shared/settings';
+import { Switch } from '../shared/ui/switch';
 
 export const OptionsApp = () => {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
@@ -49,96 +36,107 @@ export const OptionsApp = () => {
   };
 
   return (
-    <>
-      <CssBaseline />
-      <Container maxWidth={'sm'} sx={{ py: 4 }}>
-        <Paper sx={{ p: 4 }}>
-          <Typography variant={'h5'} gutterBottom>
-            Media File Detector Settings
-          </Typography>
-          <Typography color={'text.secondary'} mb={3}>
-            Defaults applied every time the popup opens. You can still change
-            them in the popup for a single download.
-          </Typography>
+    <div className="min-h-screen px-4 py-12">
+      <div className="mx-auto max-w-xl">
+        <div className="mb-8 flex items-center gap-3">
+          <div className="flex size-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-md shadow-indigo-500/30">
+            <ImageIcon className="size-6" strokeWidth={2.25} />
+          </div>
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight">
+              Media File Detector Settings
+            </h1>
+            <p className="text-sm text-zinc-500 dark:text-zinc-400">
+              Defaults applied every time the popup opens. You can still change
+              them in the popup for a single download.
+            </p>
+          </div>
+        </div>
 
-          <Stack spacing={3}>
-            <Box>
-              <Typography variant={'subtitle1'} fontWeight={600}>
-                Filtering
-              </Typography>
-              <FormGroup>
-                <FormControlLabel
-                  control={
-                    <Checkbox
-                      checked={settings.requireResolution}
-                      onChange={(event) =>
-                        update({ requireResolution: event.target.checked })
-                      }
-                    />
+        <div className="space-y-4">
+          <Card title="Filtering">
+            <Switch
+              label="Require resolution"
+              description="Hide images whose size is unknown."
+              checked={settings.requireResolution}
+              onChange={(requireResolution) => update({ requireResolution })}
+            />
+            <div className="flex items-center justify-between gap-4">
+              <label htmlFor="min-size" className="flex flex-col">
+                <span className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
+                  Min width and height
+                </span>
+                <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Images at or below this size are hidden.
+                </span>
+              </label>
+              <div className="relative">
+                <input
+                  id="min-size"
+                  type="number"
+                  min={0}
+                  value={settings.minWidthAndHeight}
+                  onChange={(event) =>
+                    update({
+                      minWidthAndHeight: Math.max(
+                        0,
+                        Number(event.target.value) || 0
+                      ),
+                    })
                   }
-                  label={'Require resolution (hide images with unknown size)'}
+                  className="h-9 w-28 rounded-lg border border-zinc-200 bg-white pr-8 pl-3 text-sm tabular-nums shadow-xs outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-900"
                 />
-              </FormGroup>
-              <TextField
-                variant={'filled'}
-                size={'small'}
-                type={'number'}
-                label={'Min width and height'}
-                value={settings.minWidthAndHeight}
-                onChange={(event) =>
-                  update({
-                    minWidthAndHeight: Math.max(0, Number(event.target.value) || 0),
-                  })
-                }
-                sx={{ mt: 1 }}
-              />
-            </Box>
+                <span className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-xs text-zinc-400">
+                  px
+                </span>
+              </div>
+            </div>
+          </Card>
 
-            <Box>
-              <Typography variant={'subtitle1'} fontWeight={600}>
-                Downloads
-              </Typography>
-              <FormGroup>
-                <FormControlLabel
-                  control={
-                    <Checkbox
-                      checked={settings.useTitleNaming}
-                      onChange={(event) =>
-                        update({ useTitleNaming: event.target.checked })
-                      }
-                    />
-                  }
-                  label={
-                    'Name files by page title ("<title> 01.jpg") instead of generated ids'
-                  }
-                />
-                <FormControlLabel
-                  control={
-                    <Checkbox
-                      checked={settings.zipInFolder}
-                      onChange={(event) =>
-                        update({ zipInFolder: event.target.checked })
-                      }
-                    />
-                  }
-                  label={'Put files in a folder inside the zip (unchecked: flat)'}
-                />
-              </FormGroup>
-            </Box>
+          <Card title="Downloads">
+            <Switch
+              label="Name files by page title"
+              description={
+                'Files are named "<title> 01.jpg" instead of generated ids.'
+              }
+              checked={settings.useTitleNaming}
+              onChange={(useTitleNaming) => update({ useTitleNaming })}
+            />
+            <Switch
+              label="Put files in a folder inside the zip"
+              description="When off, files sit at the zip's root."
+              checked={settings.zipInFolder}
+              onChange={(zipInFolder) => update({ zipInFolder })}
+            />
+          </Card>
+        </div>
 
-            <Box display={'flex'} alignItems={'center'} gap={2}>
-              <Button
-                variant={'contained'}
-                onClick={handleSave}
-                disabled={!loaded}
-              >
-                Save
-              </Button>
-              {saved && <Alert severity={'success'}>Settings saved</Alert>}
-            </Box>
-          </Stack>
-        </Paper>
-      </Container>
-    </>
+        <div className="mt-6 flex items-center gap-3">
+          <button
+            type="button"
+            onClick={handleSave}
+            disabled={!loaded}
+            className="inline-flex h-10 items-center rounded-lg bg-indigo-600 px-5 text-sm font-semibold text-white shadow-sm shadow-indigo-600/30 transition hover:bg-indigo-500 focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 focus-visible:outline-none disabled:opacity-50"
+          >
+            Save
+          </button>
+          {saved && (
+            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-emerald-600 dark:text-emerald-400">
+              <CheckCircle2 className="size-4" />
+              Settings saved
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
   );
 };
+
+const Card = ({ title, children }: { title: string; children: ReactNode }) => (
+  <section className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+    <h2 className="mb-4 text-xs font-semibold tracking-wider text-zinc-500 uppercase dark:text-zinc-400">
+      {title}
+    </h2>
+    <div className="space-y-4">{children}</div>
+  </section>
+);
