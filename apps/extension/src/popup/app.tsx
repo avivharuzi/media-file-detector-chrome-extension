@@ -549,32 +549,40 @@ export const App = () => {
             type="button"
             onClick={toggleSelectAllVisible}
             disabled={filteredMediaFiles.length === 0}
-            className="text-sm font-medium text-indigo-600 transition hover:text-indigo-700 disabled:opacity-40 dark:text-indigo-400 dark:hover:text-indigo-300"
+            className="shrink-0 text-sm font-medium whitespace-nowrap text-indigo-600 transition hover:text-indigo-700 disabled:opacity-40 dark:text-indigo-400 dark:hover:text-indigo-300"
           >
             {allVisibleSelected ? 'Deselect all' : 'Select all'}
           </button>
-          <span className="text-sm text-zinc-500 tabular-nums dark:text-zinc-400">
+          <span
+            className="min-w-0 truncate text-sm whitespace-nowrap text-zinc-500 tabular-nums dark:text-zinc-400"
+            title={
+              selectedValidUrls.length > 0
+                ? `${selectedSummary} selected`
+                : undefined
+            }
+          >
             {selectedValidUrls.length > 0
               ? `${selectedSummary} selected`
               : plural(filteredMediaFiles.length, tabNoun)}
           </span>
           {measuring && (
             <span
-              className="inline-flex items-center gap-1.5 text-xs text-zinc-400"
-              title="Loading each image variant to find its real size"
+              role="status"
+              className="flex shrink-0 text-zinc-400"
+              title="Checking sizes…"
             >
-              <Loader2 className="size-3.5 animate-spin" />
-              Checking sizes…
+              <Loader2 className="size-4 animate-spin" />
+              <span className="sr-only">Checking sizes…</span>
             </span>
           )}
 
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex shrink-0 items-center gap-2">
             {selectedValidUrls.length > 0 && (
               <button
                 type="button"
                 onClick={handleDownloadSelected}
                 disabled={!!zipping}
-                className="inline-flex h-9 items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3.5 text-sm font-medium text-zinc-800 shadow-xs transition hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700"
+                className="inline-flex h-9 shrink-0 items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3.5 text-sm font-medium whitespace-nowrap text-zinc-800 shadow-xs transition hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700"
               >
                 {zipping === 'selected' ? (
                   <Loader2 className="size-4 animate-spin" />
@@ -654,7 +662,7 @@ const DownloadAllButton = ({
   }, [open]);
 
   const base =
-    'inline-flex h-9 items-center bg-indigo-600 text-sm font-semibold text-white transition hover:bg-indigo-500 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:focus-visible:ring-offset-zinc-900';
+    'inline-flex h-9 shrink-0 items-center whitespace-nowrap bg-indigo-600 text-sm font-semibold text-white transition hover:bg-indigo-500 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:focus-visible:ring-offset-zinc-900';
 
   return (
     <div
