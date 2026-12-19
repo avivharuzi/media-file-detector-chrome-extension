@@ -72,13 +72,35 @@ describe('resolveFiles', () => {
     expect(files[0]?.width).toBeUndefined();
   });
 
-  it('measures every image URL, including guesses, but not videos', () => {
-    const urls = getUrlsToMeasure(buildCandidates(pageFiles), {});
+  it('probes every URL, page URLs before guesses', () => {
+    const urls = getUrlsToMeasure(buildCandidates(pageFiles), {
+      [`${SHOP}_480x.jpg?v=1`]: { width: 480, height: 480 },
+    });
 
-    expect(urls).toEqual(
-      expect.arrayContaining([`${SHOP}_grande.jpg?v=1`, `${SHOP}.jpg`])
+    expect(urls.slice(0, 3)).toEqual([
+      `${SHOP}_grande.jpg?v=1`,
+      `${SHOP}_1200x.jpg?v=1`,
+      'https://x.test/clip.mp4',
+    ]);
+    expect(urls).toContain(`${SHOP}.jpg`);
+    expect(urls).not.toContain(`${SHOP}_480x.jpg?v=1`);
+  });
+
+  it('adds the probed file size', () => {
+    const [img, video] = resolveFiles(
+      buildCandidates([
+        image('https://x.test/a.jpg'),
+        { type: 'video', src: 'https://x.test/v.mp4' },
+      ]),
+      {
+        'https://x.test/a.jpg': { width: 10, height: 10, bytes: 1234 },
+        'https://x.test/v.mp4': { bytes: 999 },
+      }
     );
-    expect(urls).not.toContain('https://x.test/clip.mp4');
+
+    expect(img).toMatchObject({ width: 10, bytes: 1234 });
+    expect(video).toMatchObject({ type: 'video', bytes: 999 });
+    expect(video?.width).toBeUndefined();
   });
 
   it('shows each URL with its own measured size and adds larger guesses once', () => {
@@ -147,11 +169,14 @@ describe('resolveFiles', () => {
       image('https://x.test/a.jpg', 800, 600),
     ]);
 
-    expect(getUrlsToMeasure(candidates, {})).toEqual([]);
     expect(resolveFiles(candidates, {})[0]).toMatchObject({
       width: 800,
       height: 600,
     });
+    // A probe without a pixel size (only bytes) doesn't override it.
+    expect(
+      resolveFiles(candidates, { 'https://x.test/a.jpg': { bytes: 5 } })[0]
+    ).toMatchObject({ width: 800, height: 600, bytes: 5 });
   });
 
   it('a page URL that was also guessed counts as a page URL', () => {

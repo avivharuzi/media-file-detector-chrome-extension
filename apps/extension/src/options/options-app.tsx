@@ -8,6 +8,8 @@ import {
   saveSettings,
 } from '../shared/settings';
 import { Switch } from '../shared/ui/switch';
+import { SORT_OPTIONS } from '../shared/sort-media';
+import { Select } from '../shared/ui/select';
 
 export const OptionsApp = () => {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
@@ -90,6 +92,27 @@ export const OptionsApp = () => {
                   px
                 </span>
               </div>
+            </div>
+          </Card>
+
+          <Card title="Display">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex flex-col">
+                <span className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
+                  Sort files by
+                </span>
+                <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Order of images and videos in the popup.
+                </span>
+              </div>
+              <Select
+                label="Sort files by"
+                hideLabel
+                size="md"
+                value={settings.sortBy}
+                options={SORT_OPTIONS}
+                onChange={(sortBy) => update({ sortBy })}
+              />
             </div>
           </Card>
 

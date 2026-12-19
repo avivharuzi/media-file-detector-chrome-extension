@@ -19,14 +19,27 @@ import {
 import { MediaFile } from '../shared/media-file';
 import {
   DetectedFile,
-  MeasuredSizes,
+  MeasuredInfo,
   buildCandidates,
   getUrlsToMeasure,
   resolveFiles,
 } from '../shared/media-variants';
-import { measureImages } from '../shared/measure-images';
+import {
+  clearFailedProbes,
+  loadProbeCache,
+  probeAll,
+  saveProbeResults,
+} from '../shared/probe-media';
+import {
+  SORT_OPTIONS,
+  SortOption,
+  formatBytes,
+  getDisplayName,
+  sortMedia,
+} from '../shared/sort-media';
 import { downloadFilesAsZip } from '../shared/download-files-as-zip';
 import { DEFAULT_SETTINGS, loadSettings } from '../shared/settings';
+import { Select } from '../shared/ui/select';
 import { Switch } from '../shared/ui/switch';
 
 enum TabValue {
@@ -60,7 +73,9 @@ export const App = () => {
   const [title, setTitle] = useState<string>('');
   const [host, setHost] = useState<string>('');
   const [selectedMediaFiles, setSelectedMediaFiles] = useState<string[]>([]);
-  const [measured, setMeasured] = useState<MeasuredSizes>({});
+  const [measured, setMeasured] = useState<MeasuredInfo>({});
+  const [cacheReady, setCacheReady] = useState(false);
+  const [sortBy, setSortBy] = useState<SortOption>(DEFAULT_SETTINGS.sortBy);
   const [zipping, setZipping] = useState<ZipKind | null>(null);
   const [rescanning, setRescanning] = useState(false);
 
@@ -99,19 +114,33 @@ export const App = () => {
     [candidates, measured]
   );
 
-  // Measure the real size of every candidate URL; the page's own numbers are
-  // missing or unreliable for srcset images and URLs found in the source.
+  // Results from earlier popups this browser session, so reopening is instant.
   useEffect(() => {
-    if (!urlsToMeasure.length) {
+    loadProbeCache()
+      .then((cache) => setMeasured((prev) => ({ ...cache, ...prev })))
+      .finally(() => setCacheReady(true));
+  }, []);
+
+  // Probe every URL for its real pixel and file size (header bytes only); the
+  // page's own numbers are missing or unreliable for srcset images and URLs
+  // found in the source.
+  useEffect(() => {
+    if (!cacheReady || !urlsToMeasure.length) {
       return;
     }
 
-    return measureImages(urlsToMeasure, (results) =>
-      setMeasured((prev) => ({ ...prev, ...results }))
+    const types = new Map(candidates.map((c) => [c.src, c.type]));
+
+    return probeAll(
+      urlsToMeasure.map((src) => ({ src, type: types.get(src) ?? 'image' })),
+      (results) => {
+        setMeasured((prev) => ({ ...prev, ...results }));
+        saveProbeResults(results);
+      }
     );
     // Only restart when the set of files changes, not on every batch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [candidates]);
+  }, [candidates, cacheReady]);
 
   const measuring = urlsToMeasure.length > 0;
 
@@ -133,12 +162,15 @@ export const App = () => {
 
   const filteredMediaFiles = useMemo(
     () =>
-      validMediaFiles.filter(
-        (file) =>
-          (file.type === 'image' && tabValue === TabValue.Images) ||
-          (file.type === 'video' && tabValue === TabValue.Videos)
+      sortMedia(
+        validMediaFiles.filter(
+          (file) =>
+            (file.type === 'image' && tabValue === TabValue.Images) ||
+            (file.type === 'video' && tabValue === TabValue.Videos)
+        ),
+        sortBy
       ),
-    [validMediaFiles, tabValue]
+    [validMediaFiles, tabValue, sortBy]
   );
 
   const selectedValidUrls = useMemo(
@@ -182,6 +214,7 @@ export const App = () => {
         setRequireResolution(settings.requireResolution);
         setUseTitleNaming(settings.useTitleNaming);
         setZipInFolder(settings.zipInFolder);
+        setSortBy(settings.sortBy);
       } catch (error) {
         console.error(error);
       }
@@ -233,6 +266,19 @@ export const App = () => {
     }
 
     setRescanning(true);
+    // Retry URLs that failed before; keep the sizes we already know.
+    const failed = Object.keys(measured).filter(
+      (src) => measured[src] === null
+    );
+
+    if (failed.length) {
+      await clearFailedProbes(failed);
+      setMeasured((prev) =>
+        Object.fromEntries(
+          Object.entries(prev).filter(([, info]) => info !== null)
+        )
+      );
+    }
 
     // Keep the spinner visible briefly so a fast rescan still reads as one.
     await Promise.all([
@@ -408,7 +454,16 @@ export const App = () => {
             onChange={setRequireResolution}
           />
 
-          <div className="ml-auto flex items-center gap-4">
+          <div className="ml-auto">
+            <Select
+              label="Sort"
+              value={sortBy}
+              options={SORT_OPTIONS}
+              onChange={setSortBy}
+            />
+          </div>
+
+          <div className="flex w-full items-center gap-4">
             <Switch
               label="Name by title"
               checked={useTitleNaming}
@@ -419,25 +474,18 @@ export const App = () => {
               checked={zipInFolder}
               onChange={setZipInFolder}
             />
-          </div>
-
-          {useTitleNaming && (
-            <div className="flex w-full items-center gap-2">
-              <label
-                htmlFor="file-title"
-                className="shrink-0 text-xs font-medium text-zinc-500 dark:text-zinc-400"
-              >
-                File name (title)
-              </label>
+            {useTitleNaming && (
               <input
                 id="file-title"
+                aria-label="File name (title)"
+                title="File name (title)"
                 value={title}
                 onChange={(event) => setTitle(event.target.value)}
-                placeholder="files"
+                placeholder="File name (title)"
                 className="h-8 min-w-0 flex-1 rounded-md border border-zinc-200 bg-white px-2.5 text-sm shadow-xs transition outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-900"
               />
-            </div>
-          )}
+            )}
+          </div>
         </section>
       )}
 
@@ -803,8 +851,13 @@ const MediaCard = ({
           className="min-w-0 flex-1 truncate px-1 text-xs text-zinc-500 dark:text-zinc-400"
           title={file.src}
         >
-          {fileLabel(file.src)}
+          {getDisplayName(file.src)}
         </span>
+        {file.bytes ? (
+          <span className="shrink-0 text-[11px] text-zinc-400 tabular-nums">
+            {formatBytes(file.bytes)}
+          </span>
+        ) : null}
         <IconButton label="Open in new tab" onClick={onOpen}>
           <ExternalLink className="size-4" />
         </IconButton>
@@ -861,18 +914,3 @@ const EmptyState = ({
     </div>
   </div>
 );
-
-const fileLabel = (src: string): string => {
-  if (src.startsWith('data:')) {
-    return 'Embedded data';
-  }
-
-  try {
-    const url = new URL(src);
-    const name = decodeURIComponent(url.pathname.split('/').pop() || '');
-
-    return name || url.hostname;
-  } catch {
-    return src;
-  }
-};

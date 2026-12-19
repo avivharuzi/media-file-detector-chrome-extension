@@ -11,8 +11,15 @@ export interface ImageSize {
   height: number;
 }
 
-/** A measured size, or null when the URL failed to load as an image. */
-export type MeasuredSizes = Record<string, ImageSize | null>;
+/** What probing a URL found: pixel size (images) and file size in bytes. */
+export interface MediaInfo {
+  width?: number | undefined;
+  height?: number | undefined;
+  bytes?: number | undefined;
+}
+
+/** Probe results by URL; null when the URL failed to load (or isn't an image). */
+export type MeasuredInfo = Record<string, MediaInfo | null>;
 
 export interface MediaCandidate {
   type: MediaFile['type'];
@@ -29,6 +36,8 @@ export interface DetectedFile extends MediaFile {
   /** Unique id for the entry (its URL). */
   key: string;
   generated: boolean;
+  /** File size in bytes, when known. */
+  bytes?: number;
 }
 
 /** Query params that only pick a size, quality or format. */
@@ -171,25 +180,37 @@ export const buildCandidates = (files: MediaFile[]): MediaCandidate[] => {
   return Array.from(bySrc.values());
 };
 
-/** Image URLs whose real size isn't known yet. */
+/** URLs not probed yet: page URLs first so their cards fill in first. */
 export const getUrlsToMeasure = (
   candidates: MediaCandidate[],
-  measured: MeasuredSizes
-): string[] =>
-  candidates
-    .filter(
-      (c) =>
-        c.type === 'image' && !(c.width && c.height) && !(c.src in measured)
-    )
-    .map((c) => c.src);
+  measured: MeasuredInfo
+): string[] => {
+  const pending = candidates.filter((c) => !(c.src in measured));
+
+  return [
+    ...pending.filter((c) => !c.generated),
+    ...pending.filter((c) => c.generated),
+  ].map((c) => c.src);
+};
 
 const sizeOf = (
   candidate: MediaCandidate,
-  measured: MeasuredSizes
-): ImageSize | null | undefined =>
-  candidate.width && candidate.height
-    ? { width: candidate.width, height: candidate.height }
-    : measured[candidate.src];
+  measured: MeasuredInfo
+): ImageSize | null | undefined => {
+  if (candidate.width && candidate.height) {
+    return { width: candidate.width, height: candidate.height };
+  }
+
+  const info = measured[candidate.src];
+
+  if (info === undefined || info === null) {
+    return info;
+  }
+
+  return info.width && info.height
+    ? { width: info.width, height: info.height }
+    : null;
+};
 
 const area = (size: ImageSize) => size.width * size.height;
 
@@ -202,7 +223,7 @@ const area = (size: ImageSize) => size.width * size.height;
  */
 export const resolveFiles = (
   candidates: MediaCandidate[],
-  measured: MeasuredSizes
+  measured: MeasuredInfo
 ): DetectedFile[] => {
   const bySrc = new Map(candidates.map((c) => [c.src, c]));
   const shownGuesses = new Set<string>();
@@ -249,6 +270,12 @@ export const resolveFiles = (
     if (size) {
       file.width = size.width;
       file.height = size.height;
+    }
+
+    const bytes = measured[c.src]?.bytes;
+
+    if (bytes) {
+      file.bytes = bytes;
     }
 
     return [file];
