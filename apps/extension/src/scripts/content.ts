@@ -66,16 +66,17 @@ const EXTENSION_PATTERN = [
   ...VIDEO_SUPPORTED_EXTENSIONS,
 ].join('|');
 
-/**
- * Matches absolute (`https://…`), protocol-relative (`//cdn…`) and relative
- * (`/assets/a.png`, `./a.png`, `img/a.png`) paths that end in a supported
- * extension, with an optional query string. Stops at quotes, whitespace,
- * brackets and other characters that end a URL inside HTML, JS, JSON or CSS.
- */
-const SOURCE_URL_REGEX = new RegExp(
-  `(?:https?:)?[^\\s"'\`<>()\\[\\]{}=;|^\\\\*]*?\\.(?:${EXTENSION_PATTERN})(?:\\?[^\\s"'\`<>()\\[\\]{}\\\\]*)?(?![\\w.])`,
+/** A supported extension that ends a path, plus its query string if any. */
+const SOURCE_EXTENSION_REGEX = new RegExp(
+  `\\.(?:${EXTENSION_PATTERN})(?![\\w.])(?:\\?[^\\s"'\`<>()\\[\\]{}\\\\]*)?`,
   'gi'
 );
+
+/** Characters that can't be part of a path inside HTML, JS, JSON or CSS. */
+const PATH_DELIMITER_REGEX = /[\s"'`<>()[\]{}=;|^\\*]/;
+
+/** Longest path to accept, so unbroken text (base64) stays cheap to scan. */
+const MAX_PATH_LENGTH = 2048;
 
 /** Max characters of source text to scan, so huge pages stay fast. */
 const MAX_SOURCE_LENGTH = 5_000_000;
@@ -90,12 +91,28 @@ const unescapeSource = (text: string): string =>
     .replace(/&quot;|&#34;|&#x22;/gi, '"')
     .replace(/&amp;/gi, '&');
 
+/**
+ * Absolute (`https://…`), protocol-relative (`//cdn…`) and relative
+ * (`/assets/a.png`, `./a.png`, `img/a.png`) media URLs in any text. Finds
+ * extensions first and walks back to the start of the path, which stays linear
+ * on long unbroken text where a single "path then extension" regex doesn't.
+ */
 const extractUrlsFromSource = (text: string, baseUrl: string): string[] => {
   const urls = new Set<string>();
   const source = unescapeSource(text.slice(0, MAX_SOURCE_LENGTH));
+  let previousEnd = 0;
 
-  for (const match of source.matchAll(SOURCE_URL_REGEX)) {
-    const candidate = match[0];
+  for (const match of source.matchAll(SOURCE_EXTENSION_REGEX)) {
+    const min = Math.max(previousEnd, match.index - MAX_PATH_LENGTH);
+    let start = match.index;
+
+    while (start > min && !PATH_DELIMITER_REGEX.test(source[start - 1] ?? '')) {
+      start--;
+    }
+
+    previousEnd = match.index + match[0].length;
+
+    const candidate = source.slice(start, previousEnd).replace(/^,+/, '');
 
     // A bare "logo.png" inside a script is usually relative to some other
     // base (a CDN prefix built at runtime), so require at least one slash.
@@ -250,51 +267,285 @@ const collectImageCandidates = (img: HTMLImageElement): MediaFile[] => {
   return files;
 };
 
-const findMediaFiles = async (): Promise<MediaFile[]> => {
-  const images = Array.from(
-    document.querySelectorAll<HTMLImageElement>('img')
-  ).flatMap(collectImageCandidates);
+const isMediaFile = (file: MediaFile | null): file is MediaFile =>
+  file !== null;
 
-  const pictureSources = Array.from(
-    document.querySelectorAll<HTMLSourceElement>('picture source[srcset]')
+/** Media referenced by elements in `root`, including `root` itself. */
+const collectFromElements = (root: Document | Element): MediaFile[] => {
+  const select = <T extends Element>(selector: string): T[] => [
+    ...(root instanceof Element && root.matches(selector) ? [root as T] : []),
+    ...Array.from(root.querySelectorAll<T>(selector)),
+  ];
+
+  const images = select<HTMLImageElement>('img').flatMap(
+    collectImageCandidates
+  );
+
+  const pictureSources = select<HTMLSourceElement>(
+    'picture source[srcset]'
   ).flatMap((source) =>
     parseSrcset(source.srcset).map((src): MediaFile => ({ type: 'image', src }))
   );
 
   const videos = [
-    ...Array.from(document.querySelectorAll<HTMLSourceElement>('video')),
-    ...Array.from(document.querySelectorAll<HTMLSourceElement>('video source')),
-  ].map(
-    (video) =>
-      ({
-        type: 'video',
-        src: video.src,
-      } as MediaFile)
+    ...select<HTMLVideoElement>('video'),
+    ...select<HTMLSourceElement>('video source'),
+  ].map((video): MediaFile => ({ type: 'video', src: video.src }));
+
+  // Read attributes, not properties: on SVG elements .href is an object.
+  const urls = ['href', 'src'].flatMap((name) =>
+    select(`[${name}]`).map((element) =>
+      toAbsoluteUrl(element.getAttribute(name) ?? '')
+    )
   );
 
-  const hrefUrls = Array.from(
-    document.querySelectorAll<HTMLAnchorElement>('[href]')
-  ).map((a) => a.href);
-
-  const srcUrls = Array.from(
-    document.querySelectorAll<HTMLImageElement>('[src]')
-  ).map((img) => img.src);
-
-  const mediaFilesFromUrls = [...hrefUrls, ...srcUrls]
-    .map(classifyUrl)
-    .filter((file): file is MediaFile => file !== null);
-
-  // DOM results go first so their width/height win when deduplicating.
-  const mediaFiles = [
+  return [
     ...images,
     ...pictureSources,
     ...videos,
-    ...mediaFilesFromUrls,
-    ...(await findMediaFilesInSource()),
+    ...urls.map((url) => classifyUrl(url ?? '')).filter(isMediaFile),
+  ].filter((file) => file.src);
+};
+
+/**
+ * Remembers media the page has shown since it loaded, so files that were
+ * removed or swapped out (lightboxes, carousels) can still be listed. Kept in
+ * memory only, so a page reload starts over.
+ */
+const createHistory = () => {
+  const MAX_FILES = 5000;
+
+  /** Attributes that commonly hold media URLs and get swapped in place. */
+  const WATCHED_ATTRIBUTES = [
+    'src',
+    'srcset',
+    'href',
+    'poster',
+    'style',
+    'data-src',
+    'data-srcset',
+    'data-original',
+    'data-image',
+    'data-img',
+    'data-full',
+    'data-large',
+    'data-zoom',
+    'data-zoom-image',
+    'data-bg',
+    'data-background',
   ];
 
+  const files = new Map<string, MediaFile>();
+  const queue = new Set<Element>();
+  let running = false;
+  let idleHandle: number | undefined;
+
+  // blob: URLs die with their element and data: URLs are mostly lazy-load
+  // placeholders, so only files that can still be fetched are remembered.
+  // Sizes are left out: an element may be mid-swap, and the popup measures.
+  const remember = (found: MediaFile[]) => {
+    for (const { type, src } of found) {
+      if (files.size < MAX_FILES && /^https?:/i.test(src) && !files.has(src)) {
+        files.set(src, { type, src, captured: true });
+      }
+    }
+  };
+
+  const rememberText = (text: string) =>
+    remember(
+      extractUrlsFromSource(text, document.baseURI)
+        .map(classifyUrl)
+        .filter(isMediaFile)
+    );
+
+  const hasQueuedAncestor = (element: Element) => {
+    for (let node = element.parentElement; node; node = node.parentElement) {
+      if (queue.has(node)) {
+        return true;
+      }
+    }
+
+    return false;
+  };
+
+  /** Reads queued elements; ones already removed still hold their content. */
+  const processQueue = () => {
+    const roots = Array.from(queue).filter((el) => !hasQueuedAncestor(el));
+    queue.clear();
+
+    for (const root of roots) {
+      remember(collectFromElements(root));
+      rememberText(root.outerHTML);
+    }
+  };
+
+  const enqueue = (element: Element) => {
+    queue.add(element);
+
+    idleHandle ??= window.requestIdleCallback(
+      () => {
+        idleHandle = undefined;
+        processQueue();
+      },
+      { timeout: 1000 }
+    );
+  };
+
+  const rememberAttribute = (element: Element, name: string, value: string) => {
+    if (name === 'srcset' || name === 'data-srcset') {
+      remember(parseSrcset(value).map((src) => ({ type: 'image', src })));
+    } else if (name === 'style') {
+      if (value.includes('url(')) {
+        rememberText(value);
+      }
+    } else {
+      const src = toAbsoluteUrl(value);
+
+      if (!src) {
+        return;
+      }
+
+      // An <img>/<video> src is media even without a known file extension.
+      const isImage = name === 'src' && element.tagName === 'IMG';
+      const isVideo =
+        name === 'src' &&
+        (element.tagName === 'VIDEO' ||
+          element.parentElement?.tagName === 'VIDEO');
+      const file = isImage
+        ? ({ type: 'image', src } as const)
+        : isVideo
+        ? ({ type: 'video', src } as const)
+        : classifyUrl(src);
+
+      if (file) {
+        remember([file]);
+      }
+    }
+  };
+
+  const onMutations = (records: MutationRecord[]) => {
+    for (const {
+      type,
+      target,
+      addedNodes,
+      attributeName,
+      oldValue,
+    } of records) {
+      if (type === 'attributes') {
+        const element = target as Element;
+        const name = attributeName ?? '';
+
+        // Values can be swapped again before we run, so read the old one too.
+        for (const value of [oldValue, element.getAttribute(name)]) {
+          if (value) {
+            rememberAttribute(element, name, value);
+          }
+        }
+
+        continue;
+      }
+
+      addedNodes.forEach((node) => {
+        if (node instanceof Element) {
+          enqueue(node);
+        } else if (
+          target instanceof Element &&
+          target.matches('script,style')
+        ) {
+          enqueue(target);
+        }
+      });
+    }
+  };
+
+  // Files the browser actually loaded, including ones no element points to
+  // (preloaded with `new Image()`, backgrounds from external stylesheets).
+  const onResources = (entries: PerformanceEntryList) =>
+    remember(
+      entries.map((entry) => classifyUrl(entry.name)).filter(isMediaFile)
+    );
+
+  const mutations = new MutationObserver(onMutations);
+  const resources = new PerformanceObserver((list) =>
+    onResources(list.getEntries())
+  );
+
+  return {
+    start() {
+      if (running) {
+        return;
+      }
+
+      running = true;
+      mutations.observe(document, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeOldValue: true,
+        attributeFilter: WATCHED_ATTRIBUTES,
+      });
+      resources.observe({ type: 'resource', buffered: true });
+
+      if (document.documentElement) {
+        enqueue(document.documentElement);
+      }
+    },
+
+    stop() {
+      running = false;
+      mutations.disconnect();
+      resources.disconnect();
+      queue.clear();
+      files.clear();
+    },
+
+    /** Everything remembered so far, including changes not processed yet. */
+    getFiles(): MediaFile[] {
+      if (!running) {
+        return [];
+      }
+
+      onMutations(mutations.takeRecords());
+      onResources(resources.takeRecords());
+      processQueue();
+
+      return Array.from(files.values());
+    },
+  };
+};
+
+const mediaHistory = createHistory();
+
+const setHistoryEnabled = (enabled: boolean) =>
+  enabled ? mediaHistory.start() : mediaHistory.stop();
+
+// Start before the setting is read so nothing early in the page is missed.
+mediaHistory.start();
+
+// Same key and default as `captureHistory` in shared/settings.ts, which can't
+// be imported here at runtime (see CLAUDE.md).
+const historySettingReady = chrome.storage.sync
+  .get({ captureHistory: true })
+  .then(({ captureHistory }) => setHistoryEnabled(captureHistory !== false))
+  .catch(console.error);
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'sync' && changes['captureHistory']) {
+    setHistoryEnabled(changes['captureHistory'].newValue !== false);
+  }
+});
+
+const findMediaFiles = async (): Promise<MediaFile[]> => {
+  await historySettingReady;
+
+  // What's on the page now goes first: its width/height win when
+  // deduplicating, and only files found nowhere else count as captured.
   return uniqueByProperty(
-    mediaFiles.filter((file) => file.src),
+    [
+      ...collectFromElements(document),
+      ...(await findMediaFilesInSource()),
+      ...mediaHistory.getFiles(),
+    ],
     'src'
   );
 };

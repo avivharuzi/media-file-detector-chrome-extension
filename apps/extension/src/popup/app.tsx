@@ -847,6 +847,15 @@ const MediaCard = ({
           </span>
         )}
 
+        {file.captured && (
+          <span
+            className="absolute bottom-2 left-2 rounded-md bg-emerald-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm"
+            title="Seen since the page loaded, but not found in the current scan"
+          >
+            Captured
+          </span>
+        )}
+
         {file.width && file.height ? (
           <span className="absolute right-2 bottom-2 rounded-md bg-black/60 px-1.5 py-0.5 text-[11px] font-medium text-white tabular-nums backdrop-blur-sm">
             {file.width}×{file.height}

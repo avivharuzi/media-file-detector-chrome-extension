@@ -86,6 +86,27 @@ describe('resolveFiles', () => {
     expect(urls).not.toContain(`${SHOP}_480x.jpg?v=1`);
   });
 
+  it('marks captured files, but not guesses made from them', () => {
+    const files = resolveFiles(
+      buildCandidates([
+        image(`${SHOP}_480x.jpg`),
+        { ...image(`${SHOP}.jpg`), captured: true },
+        { ...image('https://x.test/gone.jpg?w=100'), captured: true },
+      ]),
+      {
+        'https://x.test/gone.jpg?w=100': { width: 100, height: 100 },
+        'https://x.test/gone.jpg': { width: 900, height: 900 },
+      }
+    );
+
+    expect(files.map((f) => [f.src, f.generated, !!f.captured])).toEqual([
+      [`${SHOP}_480x.jpg`, false, false],
+      [`${SHOP}.jpg`, false, true],
+      ['https://x.test/gone.jpg?w=100', false, true],
+      ['https://x.test/gone.jpg', true, false],
+    ]);
+  });
+
   it('adds the probed file size', () => {
     const [img, video] = resolveFiles(
       buildCandidates([

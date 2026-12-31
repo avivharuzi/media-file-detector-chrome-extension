@@ -30,6 +30,8 @@ export interface MediaCandidate {
   generated: boolean;
   /** For guesses: the page URLs this one was derived from. */
   parents: string[];
+  /** Seen earlier on the page, but not in the current scan. */
+  captured?: boolean | undefined;
 }
 
 export interface DetectedFile extends MediaFile {
@@ -144,6 +146,10 @@ export const buildCandidates = (files: MediaFile[]): MediaCandidate[] => {
       return;
     }
 
+    if (existing.generated && !candidate.generated) {
+      existing.captured = candidate.captured;
+    }
+
     // Seen on the page beats guessed; a known size beats an unknown one.
     existing.generated = existing.generated && candidate.generated;
     existing.parents = existing.generated
@@ -168,6 +174,7 @@ export const buildCandidates = (files: MediaFile[]): MediaCandidate[] => {
       height: file.height || undefined,
       generated: false,
       parents: [],
+      captured: file.captured,
     });
 
     if (file.type === 'image') {
@@ -270,6 +277,10 @@ export const resolveFiles = (
     if (size) {
       file.width = size.width;
       file.height = size.height;
+    }
+
+    if (c.captured) {
+      file.captured = true;
     }
 
     const bytes = measured[c.src]?.bytes;

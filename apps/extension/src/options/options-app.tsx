@@ -56,6 +56,15 @@ export const OptionsApp = () => {
         </div>
 
         <div className="space-y-4">
+          <Card title="Detection">
+            <Switch
+              label="Remember files the page removes"
+              description="Also list images and videos seen since the page loaded, even if they're gone now (lightboxes, carousels). Cleared when the page reloads."
+              checked={settings.captureHistory}
+              onChange={(captureHistory) => update({ captureHistory })}
+            />
+          </Card>
+
           <Card title="Filtering">
             <Switch
               label="Require resolution"

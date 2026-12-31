@@ -9,6 +9,8 @@ export interface Settings {
   zipInFolder: boolean;
   /** Order of files in the popup grid. */
   sortBy: SortOption;
+  /** Also list files the page showed earlier but has since removed. */
+  captureHistory: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -18,6 +20,8 @@ export const DEFAULT_SETTINGS: Settings = {
   // The zip has always been flat (files at its root), so keep that as the default.
   zipInFolder: false,
   sortBy: 'default',
+  // The content script repeats this key and default; keep them in sync.
+  captureHistory: true,
 };
 
 export const loadSettings = async (): Promise<Settings> => {
